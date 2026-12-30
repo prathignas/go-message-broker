@@ -25,11 +25,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Check formatting
+      - name: Check formatting and vet the current broker
         run: |
-          gofmt -l .
-          test -z "$(gofmt -l .)"
-      - run: go vet ./...
+          gofmt -l ./*.go
+          test -z "$(gofmt -l ./*.go)"
+          go vet .
+      - name: Vet earlier exercises
+        # Days 17–20 preserve the original Attempts tag. See docs/day26.md.
+        run: go vet -structtag=false ./days/...
       - run: go build ./...
       - run: go test -race -shuffle=on -cover ./...
       - name: Exercise all benchmarks

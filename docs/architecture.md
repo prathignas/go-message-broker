@@ -1,8 +1,17 @@
 # Follow one order through the broker
 
-[README](../README.md) · [HTTP examples](api.md) · [Tests by day](history.md)
+[README](../README.md) · [HTTP examples](api.md) · [All 26 days](history.md) · [Day 26 review](day26.md)
 
 Suppose the payload is `pack the books`. We'll use `101` as a short example ID. The HTTP handlers generate the real ID from `UnixNano()`.
+
+## How the design changed
+
+| Starting point | Problem | Change |
+| --- | --- | --- |
+| [Day 10 · FIFO](../days/day10/day10-queue.go#L53-L71) | The queue vanishes on restart. | [Day 11](../days/day11/day11-persistent-queue.go#L47-L95) appends each write to a file and reads the rows on startup. |
+| [Day 12 · Groups](../days/day12/day12-queue.go#L107-L125) | Every group can read a message, but only one worker should take an order. | [Day 13](../days/day13/day13-workqueue.go#L129-L151) adds competing consumers. [Day 14](../days/day14/day14-unified.go#L216-L232) separates the two logs. |
+| [Day 15 · Fan-out](../days/day15/day15-fanout.go#L310) | A failure between writes leaves only one queue updated. | [Day 16](../days/day16/day16-outbox.go#L102) introduces a poller. [Day 19](../days/day19/day19-backoff.go#L388) schedules retries and [Day 20](../days/day20/day20-dlq.go#L263) sets failed events aside. |
+| [Day 13 · Take a job](../days/day13/day13-workqueue.go#L129-L151) | A worker can stop after the broker removes the job. | [Day 21](../day21-ack.go#L687-L732) keeps it on disk until ACK. |
 
 ## Where does the message go?
 
@@ -28,7 +37,7 @@ sequenceDiagram
 
 [The publish handler](../day21-ack.go#L1025-L1050) saves the event in the outbox. The client can leave once it gets the ID. A background goroutine checks for ready events every 100 ms. It calls [processPending](../day21-ack.go#L342-L360) to deliver each one.
 
-**Why keep an outbox?** Try tracing the older [direct fan-out handler](../day21-ack.go#L982-L1012). If the notification write succeeds and the order write fails, the handler returns an error. There is no pending event for the poller to revisit. With the outbox, the broker can remember exactly which event to try again.
+**Why keep an outbox?** Compare [Day 15’s original fan-out](../days/day15/day15-fanout.go#L310) with [the direct route still in the broker](../day21-ack.go#L982-L1012). If the notification write succeeds and the order write fails, the handler returns an error. There is no pending event for the poller to revisit. With the outbox, the broker can remember exactly which event to try again.
 
 ## What if the order write fails?
 

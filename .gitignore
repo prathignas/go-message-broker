@@ -9,3 +9,5 @@
 *.pem
 *.key
 .DS_Store
+/days/day05/users.json
+/days/day06/users.json

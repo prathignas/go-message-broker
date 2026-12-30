@@ -2,7 +2,24 @@
 
 I built this project to understand what happens between publishing a message and finishing the work. It runs in one Go process, uses the standard library and stores messages in local files.
 
-Take one order for a box of books. **One worker** should pack it. **Both subscribers** should hear about it. The broker handles those two jobs differently.
+**[Browse all 26 days](docs/history.md)** · [Architecture](docs/architecture.md) · [API](docs/api.md) · [Benchmarks](docs/benchmarks.md) · [Open bugs](docs/bugs.md)
+
+## Find a day
+
+| Days | What I built | Start here |
+| --- | --- | --- |
+| 1–9 | Go basics, HTTP, file storage, goroutines and rate limiting | [Calculator](days/day01/day1-calculator.go) · [Concurrency](days/day07) · [Rate limiter](days/day09/day8-ratelimiter.go) |
+| 10–14 | From a FIFO queue to separate work and pub/sub queues | [First queue](days/day10/day10-queue.go) · [Two queues](days/day14/day14-unified.go) |
+| 15–20 | Fan-out, outbox, cleanup, saved offsets, retries and dead letters | [Fan-out](days/day15/day15-fanout.go) · [Outbox](days/day16/day16-outbox.go) · [DLQ](days/day20/day20-dlq.go) |
+| 21 | Worker acknowledgements, timeouts and duplicate detection | [Broker](day21-ack.go) · [ACK tests](day21-ack_test.go) |
+| 22–25 | Measuring and testing the broker | [Benchmarks](day22_bench_test.go) · [Concurrency](day23_race_test.go) · [Integration](day24_integration_test.go) · [Restart](day25_crash_test.go) |
+| 26 | Reviewing the design and checking the results | [Day 26 review](docs/day26.md) |
+
+The [days folder](days) holds the original programs from Days 1–20. Each runs in its own directory. The root contains the Day 21 broker and the tests and benchmarks that use it.
+
+## One order, two queues
+
+Take one order for a box of books. **One worker** should pack it. **Both subscriber groups** should hear about it. The broker handles those two jobs differently.
 
 ```mermaid
 flowchart TD
@@ -19,7 +36,7 @@ flowchart TD
 
 The poller marks the event `processed` once both queues accept it. **The worker can still be packing the books.** The ACK comes later.
 
-[Architecture](docs/architecture.md) · [HTTP examples](docs/api.md) · [Days 10–25](docs/history.md) · [Benchmarks](docs/benchmarks.md) · [Bugs to investigate](docs/bugs.md)
+See [how the broker handles a partial delivery](docs/architecture.md#what-if-the-order-write-fails) or [try a failed write locally](docs/api.md#watch-a-partial-delivery).
 
 ## Try one order
 
@@ -60,7 +77,13 @@ Expect `204 No Content`. For a second experiment, publish again, take the job an
 
 ## Where to start reading
 
-The earlier days each copied and extended the broker. This repo keeps one runnable version, [day21-ack.go](day21-ack.go), alongside the five files that exercise it. The [day-by-day notes](docs/history.md) link each step to its code.
+To run the first queue, stop the current server and run this from the project root. The parentheses keep the shell in the root when the server stops.
+
+```sh
+(cd days/day10 && go run .)
+```
+
+Try the [Day 10 and Day 11 restart experiment](docs/history.md#compare-day-10-and-day-11) to see why the broker needs a log. To trace the current version, start with one of these questions.
 
 | Question | Start here |
 | --- | --- |

@@ -1,31 +1,76 @@
-# How the queue grew, day by day
+# Day 1 to Day 26
 
-[README](../README.md) · [Architecture](architecture.md) · [Open questions](bugs.md)
+[README](../README.md) · [Architecture](architecture.md) · [HTTP examples](api.md) · [Day 26 review](day26.md)
 
-Each early exercise started with the previous day's code. The links below jump to where those ideas ended up in the Day 21 broker. Days 22–25 exercise the same implementation.
+Each link opens the code for that day. The early programs are independent, so an older version can run without overwriting the current broker's logs. Start in the repository root and run one server at a time.
 
-| Day | Question | Where to look |
+## Days 1–9 · Go and HTTP
+
+| Day | Original files | What to try |
 | --- | --- | --- |
-| 10 | How do I give the first item to the next caller? | [A slice and Dequeue](../day21-ack.go#L817-L835) |
-| 11 | Where do messages come from after a restart? | [Enqueue writes a row](../day21-ack.go#L789-L815) and [NewQueue reads it back](../day21-ack.go#L487-L532) |
-| 12 | How can two groups read the same notification? | [A separate offset for each group](../day21-ack.go#L645-L685) |
-| 13 | What if only one worker should take a job? | [Take the first waiting item under a mutex](../day21-ack.go#L687-L707) |
-| 14 | How can both queues use the same interface? | [Consume chooses a path](../day21-ack.go#L754-L760) |
-| 15 | Can one HTTP request write to both queues? | [Direct fan-out](../day21-ack.go#L982-L1012) |
-| 16 | How do I remember an event when the second write fails? | [Save to the outbox](../day21-ack.go#L534-L551) and [deliver in the background](../day21-ack.go#L342-L360) |
-| 17 | Which outbox rows can I remove? | [Cleanup checks status and age](../day21-ack.go#L431-L458) |
-| 18 | How does a subscriber resume after restart? | [Save and reload group offsets](../day21-ack.go#L379-L421) |
-| 19 | Can later events proceed while a failed one waits? | [RecordFailure](../day21-ack.go#L575-L602) and [GetReady](../day21-ack.go#L614-L630) |
-| 20 | What happens after five failed attempts? | [Move to the DLQ](../day21-ack.go#L285-L294) and [replay by ID](../day21-ack.go#L1081-L1100) |
-| 21 | What if a worker takes a job and disappears? | [ACK, NACK and timeout](../day21-ack.go#L687-L780) and [six tests](../day21-ack_test.go) |
-| 22 | Why does ACK slow down with a longer queue? | [Benchmarks](../day22_bench_test.go) and [measurements](benchmarks.md) |
-| 23 | Who wins when 20 workers ask for one job? | [Concurrent access tests](../day23_race_test.go) |
-| 24 | What if notifications succeeds and orders fails? | [Partial delivery and retry](../day24_integration_test.go#L31-L62) |
-| 25 | What happens to unfinished work when the logs reopen? | [Restart tests](../day25_crash_test.go) |
+| 01 | [Calculator](../days/day01/day1-calculator.go) | Compare the two calls to `div`. Only one returns an error. |
+| 02 | [Word counter](../days/day02/wc.go) · [Sample input](../days/day02/sample.txt) | Count how many times “the” occurs after converting the words to lowercase. |
+| 03 | [Counter server](../days/day03/day3.server.go) | POST an amount to `/increment` and read `/count`. |
+| 04 | [JSON API](../days/day04/day4-json-api.go) | Create a user and fetch it by ID. Restart and see what happens to the map. |
+| 05 | [File persistence](../days/day05/day5-persistence.go) | Repeat Day 4 and inspect `users.json` after the first write. |
+| 06 | [File storage](../days/day06/day6-persistence.go) · [Tests](../days/day06/day6-persistence_test.go) | Run `go test -v ./days/day06`. The tests save and reload users in temporary folders. |
+| 07 | [Select and timeouts](../days/day07/select/main1.go) · [Jobs and results](../days/day07/workers/main2.go) · [Mutex](../days/day07/mutex/mutex.go) | Run the three programs separately. The counter example starts 1,000 goroutines. |
+| 08 | [First rate limiter](../days/day08/day8-ratelimiter.go) | Watch how the handler drops timestamps outside the last minute. |
+| 09 | [Configurable rate limiter](../days/day09/day8-ratelimiter.go) | Compare `/api?user=a` and `/login?user=a`. They have separate limits. |
 
-## Four tests worth replaying
+The Day 9 refactor reused the Day 8 filename. The folders preserve both revisions, `7096b98` and `edcc7f6`, from the original learning repository. Days 3–6 listen on port 8090. Days 8–21 use port 8080.
 
-Run from the project root. Each uses temporary files.
+```sh
+(cd days/day02 && go run .)
+(cd days/day07/mutex && go run .)
+```
+
+## Days 10–20 · Building the broker
+
+| Day | Original program | What changed |
+| --- | --- | --- |
+| 10 | [FIFO queue](../days/day10/day10-queue.go) | POST to `/publish`. Each GET to `/consume` removes the oldest item from memory. |
+| 11 | [Persistent queue](../days/day11/day11-persistent-queue.go) | Enqueue appends JSON to `queue.log`. A restart replays the file, including entries removed only from memory. |
+| 12 | [Consumer groups](../days/day12/day12-queue.go) | Each group reads the same history using its own position. Restarting resets those positions. |
+| 13 | [Work queue](../days/day13/day13-workqueue.go) | `/consume-work` takes a job and rewrites the log immediately. A worker can now fail after the job has disappeared. |
+| 14 | [Two queues](../days/day14/day14-unified.go) | Orders and notifications get separate logs. `Consume` chooses a path using `isWorkQueue`. |
+| 15 | [Direct fan-out](../days/day15/day15-fanout.go) | One request writes to both queues. What happens if only the first write succeeds? |
+| 16 | [Outbox](../days/day16/day16-outbox.go) | `/event/publish` saves the event first. A poller delivers it later. The earlier path remains at `/event/publish1`. |
+| 17 | [Cleanup](../days/day17/day17-cleanup.go) | A second ticker removes old processed events from the outbox. |
+| 18 | [Persistent offsets](../days/day18/day18-offsets.go) | Subscriber positions survive a restart. Inspect them at `/notify/offsets`. |
+| 19 | [Retry and backoff](../days/day19/day19-backoff.go) | Failed events wait 1, 2, 4 and 8 seconds between attempts. Other events can move ahead. |
+| 20 | [Dead-letter queue](../days/day20/day20-dlq.go) | A fifth failure marks the event failed. The poller moves it to `dlq.log` for manual retry or discard. |
+
+### Compare Day 10 and Day 11
+
+Start the Day 10 server in one terminal.
+
+```sh
+(cd days/day10 && go run .)
+```
+
+From a second terminal, publish one message and leave it waiting.
+
+```sh
+base=http://127.0.0.1:8080
+curl -sS -H 'Content-Type: application/json' -d '{"payload":"pack books"}' "$base/publish"
+curl -sS "$base/size"
+```
+
+Stop the server with Ctrl+C, restart the same day and check `curl -sS "$base/size"` again. Day 10 starts empty. Repeat with `(cd days/day11 && go run .)`. Day 11 reloads the message from `queue.log`. Use a fresh folder for a repeatable first run.
+
+## Days 21–26 · Acknowledgements and testing
+
+These files share the root package. Run the commands from the repository root.
+
+| Day | Files | Question |
+| --- | --- | --- |
+| 21 | [Broker](../day21-ack.go) · [ACK tests](../day21-ack_test.go) | Can another worker recover a job that never received an ACK? |
+| 22 | [Benchmarks](../day22_bench_test.go) · [Measurements](benchmarks.md) | How much extra work does ACK do at a depth of 1,000? |
+| 23 | [Concurrency tests](../day23_race_test.go) | What happens when 20 workers ask for a single job? |
+| 24 | [Integration tests](../day24_integration_test.go) | If only the order write fails, does retry create a second notification? |
+| 25 | [Restart tests](../day25_crash_test.go) | Which orders return when the files reopen? |
+| 26 | [Project review](day26.md) · [Architecture](architecture.md) · [Open bugs](bugs.md) | Which behaviors did the tests verify, and what remains to investigate? |
 
 ```sh
 go test -v -run '^TestAckSaveFailureAllowsRetry$' .
@@ -33,8 +78,3 @@ go test -race -v -run '^TestConcurrentConsume$' .
 go test -v -run '^TestIntegrationPartialFailureRetry$' .
 go test -v -run '^TestRestartRecoversOnlyUnfinishedOrders$' .
 ```
-
-1. **Failed ACK.** A directory blocks the temporary file. The worker can retry the same ACK after the obstruction is gone.
-2. **Twenty workers.** Closing a channel releases the goroutines together. Exactly one should get the job.
-3. **Partial delivery.** The test moves the retry time into the past. Check why the second attempt leaves just one notification.
-4. **Restart.** Three orders start in the queue. One finishes, one is in flight and one is waiting. Reopening the log should bring back exactly two. The test closes and reopens files, so it covers a restart without simulating a power cut.
