@@ -1,16 +1,29 @@
-# Go Message Broker
+# Go message broker
 
-A single-process HTTP broker for exploring what happens when workers stop, disk writes fail, or the server restarts. It uses the Go standard library and local files.
+I built this project to understand what happens between publishing a message and finishing the work. It runs in one Go process, uses the standard library and stores messages in local files.
 
-| If you want to… | Publish to | How delivery works |
-| --- | --- | --- |
-| Assign a job to one worker at a time | `/order/publish` | The worker acknowledges the job after processing. Unfinished jobs can return. |
-| Let several groups read the same stream | `/notify/publish` | Each group advances its own saved offset. |
-| Send one event to both destinations | `/event/publish` | A background poller retries delivery from a persistent outbox. |
+Take one order for a box of books. **One worker** should pack it. **Both subscribers** should hear about it. The broker handles those two jobs differently.
 
-## Run locally
+```mermaid
+flowchart TD
+    A["POST /event/publish"] --> B["Outbox"]
+    B --> C["Poller · every 100 ms"]
+    C -->|First write| D["Notifications"]
+    C -->|Second write| E["Orders"]
+    D --> F["Email group"]
+    D --> G["Analytics group"]
+    E --> H["One available worker"]
+    H -->|NACK| E
+    H -->|ACK| I["Remove order from log"]
+```
 
-Use Go 1.23 or later on Linux or macOS. Start one process per working directory. The broker stores its logs in `./data/` and listens on `127.0.0.1:8080`.
+The poller marks the event `processed` once both queues accept it. **The worker can still be packing the books.** The ACK comes later.
+
+[Architecture](docs/architecture.md) · [HTTP examples](docs/api.md) · [Days 10–25](docs/history.md) · [Benchmarks](docs/benchmarks.md) · [Bugs to investigate](docs/bugs.md)
+
+## Try one order
+
+Use Go 1.23 or later and a fresh checkout. The server listens on `:8080` and includes an unauthenticated test switch. Run it on a trusted local network and keep the port private.
 
 ```sh
 git clone https://github.com/prathignas/go-message-broker.git
@@ -18,53 +31,47 @@ cd go-message-broker
 go run .
 ```
 
-In a second terminal, publish a job and claim it. This example uses `curl` and `jq` with an initially empty queue. Run the block together so the ACK arrives within the 10-second lease.
+In a second terminal, publish once. Wait for the server to print `delivered ... to both queues`.
 
 ```sh
 base=http://127.0.0.1:8080
-curl -fsS -H 'Content-Type: application/json' \
-  -d '{"payload":"pack order 42"}' "$base/order/publish"
+curl -sS -H 'Content-Type: application/json' \
+  -d '{"payload":"pack the books"}' "$base/event/publish"
+```
 
-job=$(curl -fsS "$base/order/work")
-printf '%s\n' "$job"
-id=$(printf '%s' "$job" | jq -er '.id')
-receipt=$(printf '%s' "$job" | jq -er '.receipt')
-curl -fsS -X POST "$base/order/ack?id=$id&receipt=$receipt"
+Now read as two groups and one worker.
+
+```sh
+curl -sS "$base/notify/subscribe?group=email"
+curl -sS "$base/notify/subscribe?group=analytics"
+curl -sS "$base/notify/offsets"
+curl -sS "$base/order/work"
+```
+
+Look for the same message ID in all three deliveries. The offsets should read `{"analytics":1,"email":1}`. Copy the ID from the worker response into the next command.
+
+```sh
+id=REPLACE_WITH_THE_ID
+curl -sS -X POST "$base/order/ack?id=$id"
 curl -i "$base/order/work"
 ```
 
-The last request returns **204 No Content**. In a real worker, finish the job before sending the ACK. Send a NACK to return unfinished work immediately.
+Expect `204 No Content`. For a second experiment, publish again, take the job and skip the ACK. Wait 11 seconds and request work again. The same ID comes back.
 
-To see recovery, publish another job, claim it, then stop the server before acknowledging it. Restart in the same directory and request `/order/work` again. The unfinished job returns with the same ID and a fresh receipt.
+## Where to start reading
 
-## Follow an event
+The earlier days each copied and extended the broker. This repo keeps one runnable version, [day21-ack.go](day21-ack.go), alongside the five files that exercise it. The [day-by-day notes](docs/history.md) link each step to its code.
 
-```mermaid
-flowchart TD
-    P["POST /event/publish"] --> O[("Outbox")]
-    O --> R["Delivery poller"]
-    R -->|First| N[("Notifications")]
-    R -->|Second| W[("Orders")]
-    N --> G["Independent group offsets"]
-    W --> C["Competing workers"]
-    R -->|Five failed attempts| D[("Dead letters")]
-    D -->|Manual retry| O
-```
-
-A successful event publish means the outbox accepted the event. A `processed` event has reached both queues. Workers may still be processing the order, and subscribers may still be behind. See the [delivery and recovery design](docs/architecture.md) for the failure cases between those steps.
-
-## Check the implementation
+| Question | Start here |
+| --- | --- |
+| Where do the queues get created? | [main](day21-ack.go#L903-L938) and [NewQueue](day21-ack.go#L487-L532) |
+| What if only one queue accepts the event? | [processPending](day21-ack.go#L342-L360) and the [partial failure test](day24_integration_test.go#L31-L62) |
+| Can two workers get the same waiting job? | [consumeWorkQueueInternal](day21-ack.go#L687-L707) and the [20-worker test](day23_race_test.go#L28-L78) |
+| What does an ACK actually remove? | [Ack](day21-ack.go#L711-L732) and the [restart test](day25_crash_test.go#L36-L51) |
 
 ```sh
-go vet ./...
-go test -race -count=1 ./...
-go test -run '^$' -bench . -benchmem -benchtime=10x ./...
+go test ./...
+go test -race ./...
 ```
 
-The [benchmark notes](docs/benchmarks.md) explain what each measurement includes. The [development history](docs/history.md) connects the tests to the bugs and design questions that motivated them.
-
-## Scope
-
-Use this broker for local experiments. It has no authentication or replication, and the data files contain plaintext payloads. A directory lock prevents a second broker from opening the same data directory. Queue state lives in memory as well as on disk. Notification history grows with every notification, and acknowledging one order rewrites the remaining work. Consumers must tolerate repeat deliveries.
-
-See the [HTTP API](docs/api.md) for route details, independent subscriber examples, and dead-letter operations.
+The tests use temporary directories. The running server keeps its logs in the directory where you started it. Restart there to pick up unfinished work.

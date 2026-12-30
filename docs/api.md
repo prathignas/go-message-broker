@@ -1,70 +1,85 @@
-# HTTP API
+# HTTP examples
 
-[README](../README.md) · [Delivery and recovery](architecture.md)
+[README](../README.md) · [Architecture](architecture.md) · [Source](../day21-ack.go#L837-L1138)
 
-Run `go run .` in the module root and set `base=http://127.0.0.1:8080` in a second shell.
+Start `go run .` in one terminal. In another, set `base=http://127.0.0.1:8080`. All publish examples use a JSON body such as `{"payload":"pack the books"}`. The server sets the ID.
 
-## Publish
+## Pick a publishing route
 
-Send one UTF-8 JSON object with a string `payload`. The 1 MiB limit applies to the complete request body, including JSON encoding. A successful publish returns `201 Created` with an `id` and a `status`. Invalid bodies return `400` and oversized bodies return `413`.
-
-| Method | Route | What has happened when the response arrives |
+| POST route | Destination | What a 201 response means |
 | --- | --- | --- |
-| POST | `/order/publish` | The broker has persisted a job in the work queue. |
-| POST | `/notify/publish` | The broker has appended a notification to the shared history. |
-| POST | `/event/publish` | The outbox has accepted an event for asynchronous delivery to both queues. |
+| `/event/publish` | Outbox, then both queues | The event is pending. The response includes its ID. |
+| `/event/publish1` | Notifications, then orders, directly | Both writes succeeded. The response includes the ID. A partial failure has no automatic retry. |
+| `/order/publish` | Orders only | The job is queued. Read its ID from `/order/work`. |
+| `/notify/publish` | Notifications only | The event is queued. Read its ID when subscribing. |
 
-Direct publishes return the status `enqueued`. An event publish returns `queued in outbox`. Each publish gets a new ID. If a publisher times out and repeats its request, both requests may have succeeded. Include a stable business identifier in the payload when duplicates would matter.
+## Return a job and take it again
 
-## Work queue
-
-| Method | Route | Result |
-| --- | --- | --- |
-| GET | `/order/work` | `200` with `id`, `payload`, and `receipt`, or `204` when no job is ready. |
-| POST | `/order/ack?id=ID&receipt=RECEIPT` | Complete the current delivery and remove the order from the work log. |
-| POST | `/order/nack?id=ID&receipt=RECEIPT` | Return the current job for immediate redelivery. |
-
-A successful ACK or NACK returns `200` with the job ID and status `acked` or `nacked`. Use the receipt from your current claim. The lease lasts 10 seconds. A missing, expired, or stale receipt for an in-flight job returns `409`. A job that is no longer in flight returns `404`. A storage error during ACK returns `500`. Retry a failed save with the same receipt while the lease is valid. The [quick start](../README.md#run-locally) shows the full request sequence.
-
-## Notifications
-
-Each group starts at the beginning of the retained history. Readers sharing a group share its position. Omitting the group selects `default`. Malformed or repeated group parameters return `400` without advancing any group.
-
-| Method | Route | Result |
-| --- | --- | --- |
-| GET | `/notify/subscribe?group=NAME` | Read the next message and advance this group. Returns `204` when caught up. |
-| GET | `/notify/offsets` | Inspect the next message index for each group. |
-
-On a fresh broker both groups below receive the same ID. The second read for `billing` returns `204` and the offsets end at 1 for each group.
+Use an empty order queue. Copy the ID from the first response that contains one.
 
 ```sh
-curl -fsS -H 'Content-Type: application/json' \
-  -d '{"payload":"order 42 placed"}' "$base/notify/publish"
-curl -fsS "$base/notify/subscribe?group=billing"
-curl -i "$base/notify/subscribe?group=billing"
-curl -fsS "$base/notify/subscribe?group=shipping"
-curl -fsS "$base/notify/offsets"
+curl -sS -H 'Content-Type: application/json' \
+  -d '{"payload":"pack the books"}' "$base/order/publish"
+curl -sS "$base/order/work"
 ```
-
-The broker saves the offset before returning the message. A failed save returns `500` and leaves the position unchanged. A lost response after a successful save can leave the subscriber without the message. Both `/notify/subscribe` and `/order/work` change state despite using GET. The [handlers](../http.go) send `Cache-Control: no-store` and reject HEAD on these routes. Avoid prefetching or blindly retrying either request.
-
-## Outbox and dead letters
 
 ```sh
-curl -fsS -H 'Content-Type: application/json' \
-  -d '{"payload":"order 43 placed"}' "$base/event/publish"
-curl -fsS "$base/outbox/all"
-curl -fsS "$base/dlq"
+id=REPLACE_WITH_THE_ID
+curl -sS -X POST "$base/order/nack?id=$id"
+curl -sS "$base/order/work"
+curl -sS -X POST "$base/order/ack?id=$id"
+curl -i "$base/order/work"
 ```
 
-| Method | Route | Result |
-| --- | --- | --- |
-| GET | `/outbox/pending` | Events awaiting delivery, including those waiting for a retry. |
-| GET | `/outbox/all` | All retained outbox records, including recently processed events. |
-| GET | `/dlq` | Count and list of dead letters. |
-| POST | `/dlq/retry?id=ID` | Requeue a dead letter with the same ID and reset its retry state. |
-| POST | `/dlq/discard?id=ID` | Remove a dead letter without retrying delivery. |
+The NACK puts the same job at the front. The next GET takes it again. The ACK finishes it. A final GET on an empty queue returns `204`.
 
-Successful operations return `200` with the ID and status `requeued` or `discarded`. An unknown ID returns `404`. A retry or discard can return `409` when a transfer between the outbox and dead-letter queue is incomplete. Check both stores again before repeating a request.
+| Request | Result |
+| --- | --- |
+| `GET /order/work` | `200` with `id` and `payload`, or `204` when nothing is ready |
+| `POST /order/ack?id=…` | `200` on success, `404` for an ID outside `inFlight`, `500` if saving fails |
+| `POST /order/nack?id=…` | `200` when returned to the queue, `404` for an ID outside `inFlight` |
+| `GET /notify/subscribe?group=email` | Next event for this group, or `204` if caught up. An empty group name selects `default`. |
+| `GET /notify/offsets` | Map from group names to the next positions they will read |
 
-Look up the failed event's `last_error` and resolve the cause before retrying it. Discarding a dead letter cannot undo a successful write to one of the destinations.
+## Watch a partial delivery
+
+Use a fresh local instance with no other clients. The debug switch affects the entire order queue. The block below turns writes back on after the first failure.
+
+```sh
+curl -sS "$base/debug/break?queue=order&on=true"
+curl -sS -H 'Content-Type: application/json' \
+  -d '{"payload":"send a replacement"}' "$base/event/publish"
+sleep 1
+curl -sS "$base/outbox/pending"
+curl -sS "$base/debug/break?queue=order&on=false"
+sleep 3
+curl -sS "$base/outbox/all"
+```
+
+Look for `order: simulated failure` in the pending event. After the retry, look for `"status":"processed"` on that same ID. The notification queue should have just one copy. [The integration test](../day24_integration_test.go#L31-L62) checks this without waiting for the clock.
+
+## Inspect or replay a failed event
+
+To see the dead-letter queue (DLQ), leave order writes disabled for all five attempts in a local test. Allow a little over 15 seconds for the four backoff waits and poller ticks. **Turn writes back on before replaying.**
+
+```sh
+curl -sS "$base/debug/break?queue=order&on=false"
+curl -sS "$base/dlq"
+```
+
+Copy a failed ID from `messages` and retry it.
+
+```sh
+id=REPLACE_WITH_THE_ID
+curl -sS -X POST "$base/dlq/retry?id=$id"
+curl -sS "$base/outbox/all"
+```
+
+| Request | What it does |
+| --- | --- |
+| `GET /outbox/pending` | Shows pending events, including ones waiting for a retry. An empty result can be `null`. |
+| `GET /outbox/all` | Shows events still in the outbox, including recently processed ones. |
+| `GET /dlq` | Returns `count` and `messages`. Inspect `last_error` and `attempts` here. |
+| `POST /dlq/retry?id=…` | Requeues the same ID with zero attempts and removes its DLQ entry. |
+| `POST /dlq/discard?id=…` | Deletes the DLQ entry without retrying. Both DLQ actions return `404` for an unknown ID. |
+| `GET /debug/break?queue=order&on=true` | Simulates failed writes. The queue can be `order` or `notif`. Use `on=false` to restore writes. |

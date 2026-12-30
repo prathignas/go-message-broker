@@ -1,36 +1,31 @@
-# Broker benchmarks
+# Why is Consume so much faster than ACK?
 
-[README](../README.md) · [Delivery and recovery](architecture.md) · [Benchmark source](../benchmark_test.go)
+[README](../README.md) · [Day 22 source](../day22_bench_test.go)
 
-The most useful comparison here is ACK at two queue depths. A depth of 1 leaves an empty file to write. A depth of 1,000 leaves 999 records to encode and sync. The larger snapshot uses about seven times as many bytes of Go heap per operation, even though the disk timings overlap.
+[Consume](../day21-ack.go#L687-L707) moves one job from a slice to an in-memory map. [Ack](../day21-ack.go#L711-L732) builds a list of all other unfinished jobs and [rewrites the log](../day21-ack.go#L110-L143). The benchmark times different amounts of work.
 
-## Reproduce the measurements
-
-Run from the repository root on a local filesystem. Tests and benchmarks use temporary directories. No running server is required.
+## Repeat the measurement
 
 ```sh
-go version
-go test -run '^$' -bench . -benchmem -benchtime=100x -count=5 ./...
+go test -run '^$' -bench . -benchmem ./...
 ```
 
-The table reports the median of five runs of 100 operations each on an Apple M2, macOS arm64, Go 1.23.4, with eight logical processors available to Go. The range is the minimum and maximum **run average**, not per-request latency percentiles. Each message has a decimal ID and a 12-byte payload.
+One run of the original Day 22 benchmarks on an Apple M2, macOS arm64, Go 1.23.4, with eight logical processors. Times include the local filesystem where the benchmark writes to disk. They can vary between runs.
 
-| Operation | Median time/op | Range | Bytes/op | Allocs/op |
+| Benchmark | Iterations | Time per operation | Bytes per operation | Allocations per operation |
 | --- | ---: | ---: | ---: | ---: |
-| Enqueue | 1.879 ms | 1.743–2.174 ms | 194 | 1 |
-| Enqueue in parallel | 4.127 ms | 1.582–4.595 ms | 252 | 1 |
-| Claim work | 2.627 µs | 2.026–2.870 µs | 341 | 3 |
-| ACK at depth 1 | 7.972 ms | 7.754–8.245 ms | 5,200 | 13 |
-| ACK at depth 1,000 | 7.576 ms | 7.143–8.293 ms | 38,001 | 14 |
-| Outbox delivery | 14.255 ms | 14.062–15.619 ms | 6,026 | 21 |
+| Enqueue | 349 | 3.612 ms | 208 | 1 |
+| Consume | 1,248,475 | 963.7 ns | 0 | 0 |
+| ACK at depth 1 | 265 | 4.625 ms | 840 | 8 |
+| ACK at depth 1,000 | 100 | 11.432 ms | 65,626 | 1,008 |
+| Outbox delivery | 94 | 11.758 ms | 1,699 | 17 |
+| Parallel enqueue | 391 | 2.937 ms | 219 | 1 |
 
 ## What the timer includes
 
-- **Enqueue** appends and syncs a unique message. Parallel workers share one queue and serialize writes under its mutex. The parallel figure divides elapsed time by total operations across workers.
-- **Claim** scans zero to 63 outstanding deliveries, generates a random receipt, and records the lease. The benchmark resets each batch outside the timer. A claim requires no disk write.
-- **ACK** times the replacement of the work log, including file sync and rename. Setup, refill, and claim run outside the timer. Depth includes the claimed job.
-- **Outbox delivery** processes one ready event, syncs both destination writes, and rewrites its processed status. Publishing, the polling interval, verifying the saved record, and removing it are outside the timer. The destination queues grow during the run.
+- [Enqueue](../day22_bench_test.go#L46-L60) appends JSON, syncs the file and updates memory. [Parallel enqueue](../day22_bench_test.go#L172-L191) shares one queue across goroutines. Its time per operation measures aggregate throughput.
+- [Consume](../day22_bench_test.go#L62-L88) uses batches of up to 64 jobs. It checks up to 63 in-flight entries for expiry. The timer excludes building the batch and clearing the map.
+- [ACK](../day22_bench_test.go#L90-L124) starts with one job in flight. At depth 1 the replacement file is empty. At depth 1,000 the broker writes 999 remaining jobs. Setup and consumption are outside the timer.
+- [Outbox delivery](../day22_bench_test.go#L126-L170) times one call to `processPending`, including both enqueues, marking the event processed and printing the delivery line. It excludes the poller's 100 ms wait.
 
-The first depth-1,000 run allocated 1,013 objects per ACK. Encoding each existing slice element by pointer in [the log rewrite](../storage.go) reduced the median to 14 allocations without changing the file format. The broker still rewrites every remaining record. Increasing queue depth further or changing storage hardware can change the timings substantially.
-
-These measurements exclude HTTP, network time, and work performed by consumers. Use the short 10-iteration CI run to catch broken benchmarks. For performance comparisons, repeat the longer run on the same machine with the same Go version, filesystem, and background load.
+To focus on the cost of a longer log, run `go test -run '^$' -bench '^BenchmarkAck$' -benchmem .` and compare the two rows. These are direct Go calls, so the numbers exclude HTTP and worker processing time.

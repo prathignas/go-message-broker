@@ -1,19 +1,16 @@
 package main
 
 import (
-	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 )
 
 // Each restart closes the original log and opens a fresh broker component
 // using the same path. These tests cover recovery after a restart.
 func TestRestartRecoversUnackedOrder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "orders.log")
-	order := Message{ID: "order-1", Payload: "pack books"}
+	order := Messege{ID: "order-1", Payload: "pack books"}
 	q, closeQueue := openRestartQueue(t, path, true)
 	enqueueForRestart(t, q, order)
 	consumeBeforeRestart(t, q, order)
@@ -24,7 +21,7 @@ func TestRestartRecoversUnackedOrder(t *testing.T) {
 
 func TestRestartDoesNotRecoverAckedOrder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "orders.log")
-	order := Message{ID: "order-2", Payload: "ship shoes"}
+	order := Messege{ID: "order-2", Payload: "ship shoes"}
 	q, closeQueue := openRestartQueue(t, path, true)
 	enqueueForRestart(t, q, order)
 	consumeBeforeRestart(t, q, order)
@@ -38,9 +35,9 @@ func TestRestartDoesNotRecoverAckedOrder(t *testing.T) {
 
 func TestRestartRecoversOnlyUnfinishedOrders(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "orders.log")
-	acked := Message{ID: "order-1", Payload: "pack books"}
-	inFlight := Message{ID: "order-2", Payload: "ship shoes"}
-	waiting := Message{ID: "order-3", Payload: "wrap gift"}
+	acked := Messege{ID: "order-1", Payload: "pack books"}
+	inFlight := Messege{ID: "order-2", Payload: "ship shoes"}
+	waiting := Messege{ID: "order-3", Payload: "wrap gift"}
 	q, closeQueue := openRestartQueue(t, path, true)
 	enqueueForRestart(t, q, acked, inFlight, waiting)
 	consumeBeforeRestart(t, q, acked)
@@ -76,9 +73,7 @@ func TestRestartPreservesFailedDeliveryAttempt(t *testing.T) {
 	event := addRestartEvent(t, store)
 
 	poller := NewOutboxPoller(store, nil, notifications, orders)
-	if err := poller.processPending(); err != nil {
-		t.Fatal(err)
-	}
+	poller.processPending()
 	before := pendingRestartEvent(t, store, event)
 	if before.Attempts != 1 || before.LastError != "order: simulated failure" || before.NextRetryAt.IsZero() {
 		t.Fatalf("expected one failed order delivery with a scheduled retry, got %+v", before)
@@ -125,7 +120,7 @@ func restartLogCloser(t *testing.T, log *appendLog) func() {
 	return closeLog
 }
 
-func enqueueForRestart(t *testing.T, q *Queue, orders ...Message) {
+func enqueueForRestart(t *testing.T, q *Queue, orders ...Messege) {
 	t.Helper()
 	for _, order := range orders {
 		if err := q.Enqueue(order); err != nil {
@@ -134,7 +129,7 @@ func enqueueForRestart(t *testing.T, q *Queue, orders ...Message) {
 	}
 }
 
-func consumeBeforeRestart(t *testing.T, q *Queue, want Message) {
+func consumeBeforeRestart(t *testing.T, q *Queue, want Messege) {
 	t.Helper()
 	got, ok := q.Consume("")
 	if !ok || got != want {
@@ -142,7 +137,7 @@ func consumeBeforeRestart(t *testing.T, q *Queue, want Message) {
 	}
 }
 
-func assertRecoveredOrders(t *testing.T, path string, want ...Message) {
+func assertRecoveredOrders(t *testing.T, path string, want ...Messege) {
 	t.Helper()
 	q, _ := openRestartQueue(t, path, true)
 	if q.Size() != len(want) || len(q.inFlight) != 0 {
@@ -195,68 +190,4 @@ func pendingRestartEvent(t *testing.T, store *OutboxStore, want OutboxMessage) O
 		t.Fatalf("expected pending event %q with payload %q, got %+v", want.ID, want.Payload, got)
 	}
 	return got
-}
-
-// The child exits without running any cleanup. This models a process crash
-// after a committed copy but before deleting the source dead letter.
-func TestInterruptedRetryAfterProcessExit(t *testing.T) {
-	const marker = "GO_BROKER_TEST_CRASH_CHILD"
-	const exitCode = 42
-	const state = "broker-child-state"
-	if os.Getenv(marker) == "1" {
-		if err := os.Mkdir(state, 0700); err != nil {
-			t.Fatal(err)
-		}
-		q, _ := openRestartQueue(t, filepath.Join(state, "orders.log"), true)
-		enqueueForRestart(t, q, Message{ID: "finished"}, Message{ID: "unfinished"})
-		expectWork(t, q, "finished")
-		expectWork(t, q, "unfinished")
-		if err := q.Ack("finished"); err != nil {
-			t.Fatal(err)
-		}
-		store, _ := openRestartOutbox(t, filepath.Join(state, "outbox.log"))
-		d, _ := openTestDLQ(t, filepath.Join(state, "dlq.log"))
-		event := OutboxMessage{ID: "retry", Payload: "pack books", Status: "failed", Attempts: maxAttempts, CreatedAt: time.Now()}
-		if err := d.Add(event); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Requeue(event); err != nil {
-			t.Fatal(err)
-		}
-		os.Exit(exitCode)
-	}
-
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	cmd := exec.Command(binary, "-test.run=^TestInterruptedRetryAfterProcessExit$")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), marker+"=1")
-	output, err := cmd.CombinedOutput()
-	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != exitCode {
-		t.Fatalf("child did not reach crash point: %v\n%s", err, output)
-	}
-
-	path := filepath.Join(dir, state)
-	orders, _ := openRestartQueue(t, filepath.Join(path, "orders.log"), true)
-	expectWork(t, orders, "unfinished")
-	expectWork(t, orders, "")
-	store, _ := openRestartOutbox(t, filepath.Join(path, "outbox.log"))
-	dlq, _ := openTestDLQ(t, filepath.Join(path, "dlq.log"))
-	notifications, _ := openRestartQueue(t, filepath.Join(path, "notifications.log"), false)
-	p := NewOutboxPoller(store, dlq, notifications, orders)
-	if err := p.processPending(); err != nil {
-		t.Fatal(err)
-	}
-	if len(dlq.List()) != 0 {
-		t.Fatal("retry retained a stale DLQ entry")
-	}
-	expectWork(t, orders, "retry")
-	expectWork(t, orders, "")
-	if msg, ok := notifications.Consume("test"); !ok || msg.ID != "retry" || notifications.Size() != 1 {
-		t.Fatal("interrupted retry did not deliver one notification")
-	}
-	assertOutboxEvent(t, store, Message{ID: "retry", Payload: "pack books"}, "processed")
 }

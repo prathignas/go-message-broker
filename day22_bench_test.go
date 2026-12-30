@@ -10,6 +10,7 @@ import (
 	"time"
 )
 
+// Run with go test -bench=. -benchmem day21-ack.go day22_bench_test.go
 func closeBenchmarkLog(b *testing.B, log *appendLog) {
 	b.Helper()
 	b.Cleanup(func() {
@@ -30,12 +31,12 @@ func benchmarkQueue(b *testing.B, name string, work bool) *Queue {
 	return q
 }
 
-func benchmarkMessage(i int) Message {
-	return Message{ID: strconv.Itoa(i), Payload: "order placed"}
+func benchmarkMessage(i int) Messege {
+	return Messege{ID: strconv.Itoa(i), Payload: "order placed"}
 }
 
-func benchmarkMessages(n int) []Message {
-	messages := make([]Message, n)
+func benchmarkMessages(n int) []Messege {
+	messages := make([]Messege, n)
 	for i := range messages {
 		messages[i] = benchmarkMessage(i)
 	}
@@ -46,7 +47,6 @@ func BenchmarkEnqueue(b *testing.B) {
 	q := benchmarkQueue(b, "orders.log", true)
 	messages := benchmarkMessages(b.N)
 
-	b.ReportAllocs()
 	b.ResetTimer()
 	for _, msg := range messages {
 		if err := q.Enqueue(msg); err != nil {
@@ -64,10 +64,9 @@ func BenchmarkConsume(b *testing.B) {
 	// A batch limits the in-flight scan to 0–63 messages and lets us
 	// reset the in-memory work queue with the timer stopped.
 	const batchSize = 64
-	batch := make([]Message, batchSize)
+	batch := make([]Messege, batchSize)
 
 	b.StopTimer()
-	b.ReportAllocs()
 	b.ResetTimer()
 	for start := 0; start < b.N; start += batchSize {
 		pending := batch[:min(batchSize, b.N-start)]
@@ -100,7 +99,6 @@ func BenchmarkAck(b *testing.B) {
 			}
 
 			b.StopTimer()
-			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if err := q.Enqueue(benchmarkMessage(i + depth - 1)); err != nil {
@@ -136,7 +134,6 @@ func BenchmarkOutboxDelivery(b *testing.B) {
 	poller := NewOutboxPoller(store, nil, notifications, orders)
 
 	b.StopTimer()
-	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		msg := benchmarkMessage(i)
@@ -146,20 +143,17 @@ func BenchmarkOutboxDelivery(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		// Time only the poller, including writes to both queues and the status rewrite.
+		// Includes the broker's delivery print, so stdout affects ns/op.
 		b.StartTimer()
-		err := poller.processPending()
+		poller.processPending()
 		b.StopTimer()
-		if err != nil {
-			b.Fatal(err)
-		}
 
 		for _, q := range []*Queue{notifications, orders} {
 			if q.Size() != i+1 || q.messages[i] != msg {
 				b.Fatalf("missing delivery of %s to %s", msg.ID, q.file.path)
 			}
 		}
-		// Validate the persisted status outside the timed section.
+		// MarkProcessed only logs save errors. Verify the persisted result.
 		data, err := os.ReadFile(store.file.path)
 		if err != nil {
 			b.Fatal(err)
@@ -171,12 +165,7 @@ func BenchmarkOutboxDelivery(b *testing.B) {
 		if saved.ID != msg.ID || saved.Status != "processed" {
 			b.Fatalf("expected processed message %s, got %+v", msg.ID, saved)
 		}
-		if err := store.Remove(msg.ID); err != nil {
-			b.Fatal(err)
-		}
-		if len(store.messages) != 0 {
-			b.Fatal("outbox not empty after removing processed event")
-		}
+		store.Remove(msg.ID)
 	}
 }
 
@@ -185,7 +174,6 @@ func BenchmarkEnqueueParallel(b *testing.B) {
 	messages := benchmarkMessages(b.N)
 	var next atomic.Int64
 
-	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {

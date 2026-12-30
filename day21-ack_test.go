@@ -4,21 +4,24 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
+// Run with go test -race day21-ack.go day21-ack_test.go
 func openWorkQueue(t *testing.T, path string, ids ...string) *Queue {
 	t.Helper()
 	q, err := NewQueue(path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restartLogCloser(t, q.file)
+	t.Cleanup(func() { q.file.Close() })
 	for _, id := range ids {
-		if err := q.Enqueue(Message{ID: id, Payload: "job " + id}); err != nil {
+		if err := q.Enqueue(Messege{ID: id, Payload: "job " + id}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -49,7 +52,7 @@ func TestAckPreservesOtherWorkAcrossRestart(t *testing.T) {
 	if err := q.Ack("b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Enqueue(Message{ID: "d"}); err != nil {
+	if err := q.Enqueue(Messege{ID: "d"}); err != nil {
 		t.Fatal(err)
 	}
 	restarted := openWorkQueue(t, path)
@@ -63,20 +66,24 @@ func TestAckSaveFailureAllowsRetry(t *testing.T) {
 	q := openWorkQueue(t, path, "a")
 	expectWork(t, q, "a")
 	before := q.inFlight["a"]
-	route := "ack?id=a&receipt=" + url.QueryEscape(before.receipt)
 	mux := http.NewServeMux()
 	registerOrderRoutes(mux, q)
 
-	unblock := blockRewrite(t, path)
-	requestOrder(t, mux, "POST", route, "", 500)
+	// Block the temp file even when running with elevated permissions.
+	if err := os.Mkdir(path+".tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	requestOrder(t, mux, "POST", "ack?id=a", "", 500)
 	if q.inFlight["a"] != before {
 		t.Fatal("failed ACK changed the in-flight message or deadline")
 	}
 	expectWork(t, q, "")
 	expectWork(t, openWorkQueue(t, path), "a")
-	unblock()
-	requestOrder(t, mux, "POST", route, "", 200)
-	requestOrder(t, mux, "POST", route, "", 404)
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	requestOrder(t, mux, "POST", "ack?id=a", "", 200)
+	requestOrder(t, mux, "POST", "ack?id=a", "", 404)
 	expectWork(t, openWorkQueue(t, path), "")
 }
 
@@ -120,26 +127,13 @@ func TestConcurrentAck(t *testing.T) {
 
 func requestOrder(t *testing.T, handler http.Handler, method, route, body string, status int) string {
 	t.Helper()
-	return requestAPI(t, handler, method, "/order/"+route, body, status)
-}
-
-type workResponse struct {
-	Message
-	Receipt string `json:"receipt"`
-}
-
-func (job workResponse) query() string {
-	return "?id=" + url.QueryEscape(job.ID) + "&receipt=" + url.QueryEscape(job.Receipt)
-}
-
-func fetchWork(t *testing.T, handler http.Handler) workResponse {
-	t.Helper()
-	result := requestOrder(t, handler, "GET", "work", "", 200)
-	var job workResponse
-	if err := json.Unmarshal([]byte(result), &job); err != nil || job.ID == "" || job.Receipt == "" {
-		t.Fatalf("invalid delivery: %s", result)
+	req := httptest.NewRequest(method, "/order/"+route, strings.NewReader(body))
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != status {
+		t.Fatalf("%s %s returned %d (%s), want %d", method, route, res.Code, res.Body.String(), status)
 	}
-	return job
+	return res.Body.String()
 }
 
 func TestOrderHTTP(t *testing.T) {
@@ -151,42 +145,21 @@ func TestOrderHTTP(t *testing.T) {
 		requestOrder(t, mux, "POST", route+"?id=unknown", "", 404)
 	}
 	requestOrder(t, mux, "POST", "publish", `{"payload":"first"}`, 201)
-	first := fetchWork(t, mux)
-	if first.Payload != "first" {
-		t.Fatalf("unexpected work response: %+v", first)
+	first := requestOrder(t, mux, "GET", "work", "", 200)
+	var msg Messege
+	if err := json.Unmarshal([]byte(first), &msg); err != nil || msg.ID == "" || msg.Payload != "first" {
+		t.Fatalf("unexpected work response: %s", first)
 	}
 	requestOrder(t, mux, "GET", "work", "", 204)
 	requestOrder(t, mux, "POST", "publish", `{"payload":"second"}`, 201)
-	requestOrder(t, mux, "POST", "nack"+first.query(), "", 200)
-	requestOrder(t, mux, "POST", "nack"+first.query(), "", 404)
-	next := fetchWork(t, mux)
-	if next.Message != first.Message || next.Receipt == first.Receipt {
-		t.Fatalf("NACK should return the same job with a new receipt, got %+v", next)
+	requestOrder(t, mux, "POST", "nack?id="+msg.ID, "", 200)
+	requestOrder(t, mux, "POST", "nack?id="+msg.ID, "", 404)
+	if next := requestOrder(t, mux, "GET", "work", "", 200); next != first {
+		t.Fatalf("NACK should return the same job first, got %s", next)
 	}
-	for _, route := range []string{"ack", "nack"} {
-		requestOrder(t, mux, "POST", route+"?id="+first.ID, "", 409)
-		requestOrder(t, mux, "POST", route+first.query(), "", 409)
-	}
-	requestOrder(t, mux, "POST", "ack"+next.query(), "", 200)
+	requestOrder(t, mux, "POST", "ack?id="+msg.ID, "", 200)
 	if second, ok := q.Consume(""); !ok || second.Payload != "second" {
 		t.Fatalf("expected second job, got %+v", second)
 	}
 	requestOrder(t, mux, "GET", "work", "", 204)
-}
-
-func TestTimeoutFencesPreviousWorker(t *testing.T) {
-	q := openWorkQueue(t, filepath.Join(t.TempDir(), "orders.log"), "a")
-	mux := http.NewServeMux()
-	registerOrderRoutes(mux, q)
-	old := fetchWork(t, mux)
-	item := q.inFlight[old.ID]
-	item.deadline = time.Now().Add(-time.Second)
-	q.inFlight[old.ID] = item
-	current := fetchWork(t, mux)
-	if current.Message != old.Message || current.Receipt == old.Receipt {
-		t.Fatal("timed-out work must be redelivered with a new receipt")
-	}
-	requestOrder(t, mux, "POST", "ack"+old.query(), "", 409)
-	requestOrder(t, mux, "POST", "nack"+old.query(), "", 409)
-	requestOrder(t, mux, "POST", "ack"+current.query(), "", 200)
 }

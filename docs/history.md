@@ -1,42 +1,40 @@
-# Development history
+# How the queue grew, day by day
 
-[README](../README.md) · [Architecture](architecture.md) · [Benchmarks](benchmarks.md)
+[README](../README.md) · [Architecture](architecture.md) · [Open questions](bugs.md)
 
-The broker grew out of a series of Go exercises. Day numbers identify the original exercises. The standalone project combines the implementation and tests in one Go module.
+Each early exercise started with the previous day's code. The links below jump to where those ideas ended up in the Day 21 broker. Days 22–25 exercise the same implementation.
 
-| Exercises | Engineering question | What changed |
+| Day | Question | Where to look |
 | --- | --- | --- |
-| 10–11 | What survives a restart? | An HTTP FIFO queue gained an append-only message log and startup replay. |
-| 12–14 | Who should receive the next message? | Independent subscriber offsets and competing workers became separate delivery modes in one server. |
-| 15–17 | What happens if the first destination accepts an event and the second fails? | Direct fan-out led to a persistent outbox, background delivery, and cleanup of old processed events. |
-| 18–20 | How should progress survive downtime and repeated errors? | The broker persisted group offsets, scheduled retries with exponential backoff, and added a dead-letter queue with replay and discard. |
-| 21 | What if saving the ACK fails? | The broker began saving the remaining work before removing a job from memory. Tests covered failed ACKs and reopening queue files. |
-| 22–25 | Which assumptions hold under load or after reopening the logs? | Benchmarks, concurrency tests, integration scenarios, and restart tests exercised the same broker implementation. |
+| 10 | How do I give the first item to the next caller? | [A slice and Dequeue](../day21-ack.go#L817-L835) |
+| 11 | Where do messages come from after a restart? | [Enqueue writes a row](../day21-ack.go#L789-L815) and [NewQueue reads it back](../day21-ack.go#L487-L532) |
+| 12 | How can two groups read the same notification? | [A separate offset for each group](../day21-ack.go#L645-L685) |
+| 13 | What if only one worker should take a job? | [Take the first waiting item under a mutex](../day21-ack.go#L687-L707) |
+| 14 | How can both queues use the same interface? | [Consume chooses a path](../day21-ack.go#L754-L760) |
+| 15 | Can one HTTP request write to both queues? | [Direct fan-out](../day21-ack.go#L982-L1012) |
+| 16 | How do I remember an event when the second write fails? | [Save to the outbox](../day21-ack.go#L534-L551) and [deliver in the background](../day21-ack.go#L342-L360) |
+| 17 | Which outbox rows can I remove? | [Cleanup checks status and age](../day21-ack.go#L431-L458) |
+| 18 | How does a subscriber resume after restart? | [Save and reload group offsets](../day21-ack.go#L379-L421) |
+| 19 | Can later events proceed while a failed one waits? | [RecordFailure](../day21-ack.go#L575-L602) and [GetReady](../day21-ack.go#L614-L630) |
+| 20 | What happens after five failed attempts? | [Move to the DLQ](../day21-ack.go#L285-L294) and [replay by ID](../day21-ack.go#L1081-L1100) |
+| 21 | What if a worker takes a job and disappears? | [ACK, NACK and timeout](../day21-ack.go#L687-L780) and [six tests](../day21-ack_test.go) |
+| 22 | Why does ACK slow down with a longer queue? | [Benchmarks](../day22_bench_test.go) and [measurements](benchmarks.md) |
+| 23 | Who wins when 20 workers ask for one job? | [Concurrent access tests](../day23_race_test.go) |
+| 24 | What if notifications succeeds and orders fails? | [Partial delivery and retry](../day24_integration_test.go#L31-L62) |
+| 25 | What happens to unfinished work when the logs reopen? | [Restart tests](../day25_crash_test.go) |
 
-## Four experiments to repeat
+## Four tests worth replaying
 
-Run these commands from the module root. The tests use temporary files.
+Run from the project root. Each uses temporary files.
 
 ```sh
 go test -v -run '^TestAckSaveFailureAllowsRetry$' .
+go test -race -v -run '^TestConcurrentConsume$' .
 go test -v -run '^TestIntegrationPartialFailureRetry$' .
-go test -race -count=3 -run '^(TestConcurrent|TestRestart)' .
-go test -v -run '^TestInterruptedRetryAfterProcessExit$' .
+go test -v -run '^TestRestartRecoversOnlyUnfinishedOrders$' .
 ```
 
-1. [Failed ACK](../ack_test.go) blocks creation of the replacement log. The first ACK must fail without losing the job. After the obstruction is gone, a retry can complete.
-2. [Partial delivery](../integration_test.go) lets the notification write succeed and makes the order write fail. Retrying the same event must leave one notification and one order.
-3. [Concurrent access](../concurrency_test.go) exercises shared state while the race detector is active. [Restart recovery](../recovery_test.go) reopens the same paths and checks which jobs and retry fields survived.
-4. [Interrupted replay](../recovery_test.go) exits a child process without cleanup after copying a dead letter into the outbox. The parent recovers the unfinished order, completes the replay, and checks both destinations and the dead-letter queue.
-
-These tests exercise process restarts. They do not simulate sudden power loss or prove that storage hardware honors flush requests.
-
-## A restart bug that small messages missed
-
-The earlier log reader used a scanner with a default token limit around 64 KiB. A 70 KiB payload could be accepted and written, yet the order queue failed to reopen. The outbox reader stopped at the oversized record and returned an incomplete history, hiding even the smaller event that followed it.
-
-The [log reader](../storage.go) now reads through each newline and propagates read and decode errors. [Storage regression tests](../storage_test.go) write an 80 KiB record followed by a small one, then reopen the work queue, outbox, and dead-letter queue. They also check that malformed logs cause a startup error without changing the original files.
-
-```sh
-go test -v -run '^(TestLargeRecordRecovery|TestRecoveryRejectsCorruptLogs)$' .
-```
+1. **Failed ACK.** A directory blocks the temporary file. The worker can retry the same ACK after the obstruction is gone.
+2. **Twenty workers.** Closing a channel releases the goroutines together. Exactly one should get the job.
+3. **Partial delivery.** The test moves the retry time into the past. Check why the second attempt leaves just one notification.
+4. **Restart.** Three orders start in the queue. One finishes, one is in flight and one is waiting. Reopening the log should bring back exactly two. The test closes and reopens files, so it covers a restart without simulating a power cut.

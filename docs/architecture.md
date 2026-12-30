@@ -1,83 +1,86 @@
-# Delivery and recovery
+# Follow one order through the broker
 
-[README](../README.md) · [HTTP API](api.md) · [Benchmarks](benchmarks.md) · [Development history](history.md)
+[README](../README.md) · [HTTP examples](api.md) · [Tests by day](history.md)
 
-An event can be **accepted** by the outbox, **delivered** to both destinations, and still be **unfinished** at the worker. Those transitions have different failure modes. The outbox tracks delivery to queues. A worker's ACK tracks completion of a job. A subscriber's offset tracks its next read.
+Suppose the payload is `pack the books`. We'll use `101` as a short example ID. The HTTP handlers generate the real ID from `UnixNano()`.
 
-## Worker leases
+## Where does the message go?
 
-The work log contains both waiting and in-flight orders. Claiming a job changes only memory. Every claim gets a ten-second lease and a fresh receipt. An order ID identifies the job across deliveries, while the receipt identifies a specific attempt.
+[main](../day21-ack.go#L903-L938) opens the files and creates two instances of the same [Queue](../day21-ack.go#L31-L41) type. The `isWorkQueue` flag decides what [Consume](../day21-ack.go#L754-L760) does.
 
 ```mermaid
 sequenceDiagram
-    participant A as Worker A
-    participant Q as Work queue
-    participant B as Worker B
-    A->>Q: Claim work
-    Q-->>A: Job 42, receipt A
-    Note over A,Q: Lease expires
-    B->>Q: Claim work
-    Q-->>B: Job 42, receipt B
-    A->>Q: ACK job 42 with receipt A
-    Q-->>A: 409 Conflict
-    B->>Q: ACK job 42 with receipt B
-    Q->>Q: Save all other unfinished jobs
-    Q-->>B: 200 OK
+    participant C as Client
+    participant O as Outbox
+    participant P as Poller
+    participant N as Notifications
+    participant Q as Orders
+    C->>O: Publish 101
+    O-->>C: 201 queued in outbox
+    P->>O: GetReady()
+    O-->>P: Pending event 101
+    P->>N: Enqueue 101
+    N-->>P: Saved
+    P->>Q: Enqueue 101
+    Q-->>P: Saved
+    P->>O: MarkProcessed(101)
 ```
 
-A NACK returns the job to the queue immediately. An expired lease makes a job eligible for redelivery on the next claim. After a restart all unfinished jobs are available again. Redelivery and rebuilding the queue can change processing order.
+[The publish handler](../day21-ack.go#L1025-L1050) saves the event in the outbox. The client can leave once it gets the ID. A background goroutine checks for ready events every 100 ms. It calls [processPending](../day21-ack.go#L342-L360) to deliver each one.
 
-An ACK rewrites the work log with every other waiting and in-flight job. The broker removes the acknowledged job from memory only after the replacement succeeds. A failed write leaves the current claim retryable until its lease expires. The rewrite costs more as the queue grows, which is why the [ACK benchmark](benchmarks.md) varies queue depth.
+**Why keep an outbox?** Try tracing the older [direct fan-out handler](../day21-ack.go#L982-L1012). If the notification write succeeds and the order write fails, the handler returns an error. There is no pending event for the poller to revisit. With the outbox, the broker can remember exactly which event to try again.
 
-**Design workers for at-least-once delivery.** A worker may finish its external side effect and crash before ACK. Another worker can then receive the same job. Store a stable operation key with the side effect to prevent applying it twice. A receipt prevents an old worker from acknowledging a newer claim, but it cannot undo an external action.
+## What if the order write fails?
 
-## Outbox and partial delivery
+1. Notifications accepts `101` and sets `seen["101"]` in that queue. Orders returns an error.
+2. [RecordFailure](../day21-ack.go#L575-L602) records the reason, increments `Attempts` and sets `NextRetryAt` one second ahead.
+3. [GetReady](../day21-ack.go#L614-L630) skips `101` until that time. The poller can deliver `102` while `101` waits.
+4. On retry, the poller starts with notifications again. [Enqueue](../day21-ack.go#L789-L815) recognizes `101` and returns success without writing a second copy. Orders gets another chance.
+5. If delivery keeps failing, the waits are 1, 2, 4 and 8 seconds. Failure five marks the event `failed`. On the next tick [moveDeadLetters](../day21-ack.go#L285-L294) copies it into `dlq.log` before removing it from the outbox.
+
+A manual [retry](../day21-ack.go#L1081-L1100) keeps the ID and resets the attempt count. A worker NACK takes a separate path and never increments the outbox counter.
+
+## What changes when a worker takes a job?
 
 ```mermaid
 flowchart TD
-    P["Pending event"] --> N{"Notification stored?"}
-    N -->|Yes| W{"Order stored?"}
-    W -->|Yes| S["Mark processed"]
-    N -->|No| F["Record failure"]
-    W -->|No| F
-    F --> T{"Five failures?"}
-    T -->|No| R["Wait for next retry"]
-    R --> P
-    T -->|Yes| D["Move to dead letters"]
-    D -->|Retry with same ID| P
-    D -->|Discard| X["Remove dead letter"]
+    A["Waiting in q.messages"] -->|Consume| B["In q.inFlight with a 10 s deadline"]
+    B -->|NACK| A
+    B -->|Expired when another worker asks| A
+    B -->|ACK| C["Rewrite orders.log without this ID"]
+    C -->|Success| D["Delete ID from q.inFlight"]
+    C -->|Write failed| B
 ```
 
-The [poller](../poller.go) checks for ready events every 100 ms and writes notifications first. If orders are unavailable, a subscriber can see an event before a worker does. The poller retries using the same event ID. The notification queue recognizes that ID and avoids a second append.
+The [worker path](../day21-ack.go#L687-L707) holds the mutex while moving a job between the slice and the map. It releases the lock before the worker does the work. Another worker can take the next job immediately.
 
-After failures one through four the poller schedules delays of 1, 2, 4, and 8 seconds. The fifth failure ends automatic attempts. An operator can inspect the last error and retry or discard the dead letter. This retry policy applies to outbox delivery. A worker NACK does not increment the outbox failure count.
+Imagine three jobs. A worker takes `101`, a second takes `102`, and `103` waits.
 
-The poller checks once a minute for processed events older than one hour and removes them from the outbox. This cleanup leaves the notification log and all unfinished work intact.
+| Moment | Waiting | In flight | IDs on disk |
+| --- | --- | --- | --- |
+| Before either worker asks | 101, 102, 103 | — | 101, 102, 103 |
+| Both workers are busy | 103 | 101, 102 | 101, 102, 103 |
+| Worker one ACKs 101 | 103 | 102 | 103, 102 |
+| Broker restarts | 103, 102 | — | 103, 102 |
 
-A crash can interrupt the transition between two stores. When moving events to or from dead letters, the broker saves the destination copy before removing the source. Separate files provide no atomic transaction across destinations. The poller serializes transfers with manual retry and discard. An interrupted replay can leave the event in both stores. The poller clears the leftover dead letter before delivering the pending event.
+[Ack](../day21-ack.go#L711-L732) saves the waiting jobs **and** the other workers' unfinished jobs. Writing only the waiting slice would lose `102`. The order can change because the broker writes waiting jobs first and then iterates over a map. [Day 25 tests this case](../day25_crash_test.go#L36-L51).
 
-**How long does deduplication last?** Each queue remembers every ID it accepts for the lifetime of the process, so the in-memory ID sets grow with traffic. On startup, each [queue](../queue.go) rebuilds its set of seen IDs from its own log. The notification log retains the full history. An acknowledged order disappears from the work log. If the worker finishes and the broker restarts before the outbox records success, a pending event can recreate that order. This is one reason to make the external operation idempotent.
+[Nack](../day21-ack.go#L734-L752) puts the job back at the front immediately. An expired job returns when the next work request runs [requeueExpiredLocked](../day21-ack.go#L762-L780). No timer moves it in the background.
 
-## Notification offsets
+## How do subscribers read the same event?
 
-Groups read one shared history. A group offset is the index of its next message. For a group at position 7, the broker reads message 7, saves position 8, and then writes the HTTP response. A failed save leaves the group at 7. If the response is lost after the save, the next request starts at 8. Use a work queue for processing that needs an explicit acknowledgement.
+[consumePubSubInternal](../day21-ack.go#L663-L685) reads the entry at the group's offset, increments that offset and attempts to save it before returning. With messages `[101, 102]`, email can read both while analytics reads only `101`. The saved offsets are then `{"email":2,"analytics":1}`. Analytics will read `102` next. Two readers using the same group share one position.
 
-## Storage decisions
+## What survives a restart?
 
-The [server](../main.go) takes an exclusive advisory lock on `./data/` using `flock` on Linux and macOS. A second broker pointed at the same directory cannot start. External tools that ignore advisory locks can still change files.
+| File in the working directory | What the broker reloads |
+| --- | --- |
+| `orders.log` | Unacknowledged orders, including work that was in flight |
+| `notifications.log` | Notification history, even for groups that have read it |
+| `notifications.log.offsets` | The next position for each group |
+| `outbox.log` | Events, status, attempts, retry times and errors |
+| `dlq.log` | Failed events waiting for manual retry or discard |
 
-On interrupt or SIGTERM the broker drains active HTTP requests and stops the poller before closing the logs.
+[NewQueue](../day21-ack.go#L487-L532) rebuilds `messages` and `seen` from the rows still on disk. In-flight deadlines live only in memory. An ACK removes a row from the order log, so that ID will no longer be in the rebuilt order queue's `seen` map after a restart.
 
-The broker keeps the working set in memory and serializes changes under the owning store's mutex. Keeping file writes inside the critical section simplifies consistency and makes disk latency visible to concurrent callers.
-
-| File | Contents | What reopening restores |
-| --- | --- | --- |
-| `orders.log` | Unacknowledged orders | All unfinished jobs become ready |
-| `notifications.log` | Retained notification history | Messages for existing and new groups |
-| `notifications.log.offsets` | JSON map of group positions | Each group's next read |
-| `outbox.log` | Events and delivery state | Pending work, scheduled retries, and retained results |
-| `dlq.log` | Events that exhausted attempts | Failures awaiting manual action |
-
-[Storage code](../storage.go) writes one JSON record per line and syncs appends. A rewrite first creates a temporary file beside the destination, flushes and syncs it, then renames it into place. The rename commits the change. The broker attempts to sync the directory afterward and logs a failure at that step. These safeguards target process restarts on a local filesystem. They do not cover every device, power-loss, or filesystem failure.
-
-Recovery reads complete lines, including records larger than 64 KiB. Invalid JSON, an incomplete final line, or an out-of-range offset stops startup. Continuing with a partial history could cause a later rewrite to erase valid records. Stop the broker, preserve a copy of the entire data directory, and investigate the reported file before restoring a consistent backup. Missing log files can be created empty, so verify the working directory before restarting.
+[Cleanup](../day21-ack.go#L324-L340) runs every minute and removes processed outbox entries older than one hour. It leaves the notification history alone.
