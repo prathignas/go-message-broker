@@ -1,0 +1,11 @@
+/data/
+/go-message-broker
+*.test
+*.out
+*.log
+*.offsets
+*.tmp
+.env*
+*.pem
+*.key
+.DS_Store
